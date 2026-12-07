@@ -79,6 +79,7 @@ from .tts_service import (
     ReferenceSample,
     fetch_fish_tts_models,
     normalize_tts_model_list,
+    resolve_proxy_settings,
 )
 
 PLUGIN_DIR = Path(__file__).resolve().parent
@@ -197,7 +198,7 @@ class PluginSectionConfig(PluginConfigBase):
         json_schema_extra={"label": "启用插件", "order": 1},
     )
     config_version: str = Field(
-        default="1.3.0",
+        default="1.4.0",
         description="配置文件版本号",
         json_schema_extra={"label": "配置版本", "order": 2},
     )
@@ -426,6 +427,27 @@ class RequestSectionConfig(PluginConfigBase):
         le=8,
         description="同时允许进行 TTS 合成的最大并发数",
         json_schema_extra={"label": "最大并发数", "order": 6},
+    )
+
+
+class ProxySectionConfig(PluginConfigBase):
+    """Fish Audio 请求网络代理配置。"""
+
+    __ui_label__ = "网络代理"
+
+    enabled: bool = Field(
+        default=False,
+        description="是否通过显式 HTTP/HTTPS 代理访问 Fish Audio 接口与模型文档（关闭时沿用系统环境变量代理）",
+        json_schema_extra={"label": "启用网络代理", "order": 1},
+    )
+    url: str = Field(
+        default="",
+        description="代理服务器地址，例如 http://127.0.0.1:7890；支持 http://user:pass@host:port 内嵌认证（仅支持 HTTP/HTTPS，暂不支持 SOCKS）",
+        json_schema_extra={
+            "label": "代理地址",
+            "order": 2,
+            "hint": "形如 http://127.0.0.1:7890；填写后优先于系统 HTTP_PROXY/HTTPS_PROXY 环境变量",
+        },
     )
 
 
@@ -875,6 +897,7 @@ class FishAudioPluginConfig(PluginConfigBase):
     storage: StorageSectionConfig = Field(default_factory=StorageSectionConfig)
     generation: GenerationSectionConfig = Field(default_factory=GenerationSectionConfig)
     request: RequestSectionConfig = Field(default_factory=RequestSectionConfig)
+    proxy: ProxySectionConfig = Field(default_factory=ProxySectionConfig)
     fallback: FallbackSectionConfig = Field(default_factory=FallbackSectionConfig)
     audio: AudioSectionConfig = Field(default_factory=AudioSectionConfig)
 
@@ -2146,6 +2169,7 @@ class FishAudioVoicePlugin(MaiBotPlugin):
         self._models_refresh_task: Optional[asyncio.Task[Any]] = None
         self._models_periodic_task: Optional[asyncio.Task[Any]] = None
         self._unloading = False
+        self._proxy_display = "off"
 
     def normalize_plugin_config(self, config_data: Mapping[str, Any] | None) -> tuple[dict[str, Any], bool]:
         """在 SDK 默认值补齐前迁移旧版配置。"""
@@ -2228,7 +2252,9 @@ class FishAudioVoicePlugin(MaiBotPlugin):
             try:
                 try:
                     result = await fetch_fish_tts_models(
-                        timeout_seconds=timeout_seconds, logger=self._log
+                        timeout_seconds=timeout_seconds,
+                        logger=self._log,
+                        proxy_url=self._proxy_url(),
                     )
                 except Exception as exc:
                     result = {"success": False, "error": str(exc)}
@@ -2342,6 +2368,16 @@ class FishAudioVoicePlugin(MaiBotPlugin):
         plugin_sec = getattr(cfg, "plugin", None)
         return bool(getattr(plugin_sec, "enabled", True))
 
+    def _proxy_url(self) -> str:
+        """返回当前生效的显式代理地址（未启用或地址为空时返回空字符串）。"""
+        try:
+            proxy = getattr(self.config, "proxy", None)
+        except RuntimeError:
+            return ""
+        if proxy is None or not bool(getattr(proxy, "enabled", False)):
+            return ""
+        return str(getattr(proxy, "url", "") or "").strip()
+
     def _auto_voice_mode(self) -> str:
         av = getattr(self.config, "auto_voice", None)
         if av is None:
@@ -2382,6 +2418,17 @@ class FishAudioVoicePlugin(MaiBotPlugin):
         self._max_concurrency = max(1, int(cfg.request.max_concurrency or 1))
         self._semaphore = asyncio.Semaphore(self._max_concurrency)
 
+        proxy_url = self._proxy_url()
+        self._proxy_display = "off"
+        if proxy_url:
+            try:
+                self._proxy_display = resolve_proxy_settings(proxy_url).url
+            except ValueError:
+                self._proxy_display = "invalid"
+            self._log.info("Fish Audio TTS 网络代理: %s", self._proxy_display)
+        elif bool(getattr(cfg.proxy, "enabled", False)):
+            self._log.warning("已启用网络代理但 [proxy].url 为空，将回退使用系统环境变量代理")
+
         stall = float(cfg.request.stall_timeout or 0.0)
         self._tts_service = FishAudioTTSService(
             api_key=cfg.voice.fish_api_key,
@@ -2393,6 +2440,7 @@ class FishAudioVoicePlugin(MaiBotPlugin):
             retry_backoff=float(cfg.request.retry_backoff),
             max_concurrency=self._max_concurrency,
             stall_timeout=stall if stall > 0 else None,
+            proxy_url=proxy_url,
         )
         self._audio_processor = build_audio_processor(
             cfg,
@@ -2436,7 +2484,7 @@ class FishAudioVoicePlugin(MaiBotPlugin):
         cfg = self.config
         has_key = bool(str(cfg.voice.fish_api_key or "").strip())
         self._log.info(
-            "Fish Audio TTS 插件已加载 (enabled=%s, auto_mode=%s, planner_temp=%.2f, random_prob=%.2f, emotion=%s/%s, model=%s, voice_mode=%s, has_key=%s, local_voices=%d)",
+            "Fish Audio TTS 插件已加载 (enabled=%s, auto_mode=%s, planner_temp=%.2f, random_prob=%.2f, emotion=%s/%s, model=%s, voice_mode=%s, proxy=%s, has_key=%s, local_voices=%d)",
             self._is_enabled(),
             self._auto_voice_mode(),
             float(cfg.auto_voice.planner_temperature),
@@ -2445,6 +2493,7 @@ class FishAudioVoicePlugin(MaiBotPlugin):
             str(cfg.emotion.mode),
             cfg.voice.model,
             cfg.voice.voice_mode,
+            self._proxy_display,
             has_key,
             len(voices),
         )
@@ -2484,7 +2533,7 @@ class FishAudioVoicePlugin(MaiBotPlugin):
             await old_service.close()
         await self._run_storage_prune()
         self._log.info(
-            "Fish Audio TTS 配置已热重载 (version=%s, enabled=%s, auto_mode=%s, planner_temp=%.2f, random_prob=%.2f, emotion=%s/%s, model=%s, voice_mode=%s)",
+            "Fish Audio TTS 配置已热重载 (version=%s, enabled=%s, auto_mode=%s, planner_temp=%.2f, random_prob=%.2f, emotion=%s/%s, model=%s, voice_mode=%s, proxy=%s)",
             str(version or self.config.plugin.config_version),
             self._is_enabled(),
             self._auto_voice_mode(),
@@ -2494,6 +2543,7 @@ class FishAudioVoicePlugin(MaiBotPlugin):
             str(self.config.emotion.mode),
             self.config.voice.model,
             self.config.voice.voice_mode,
+            self._proxy_display,
         )
 
     def _discover_local_voices(self) -> dict[str, LocalVoiceEntry]:

@@ -35,6 +35,10 @@
    - 默认开启（`enabled = true`），在 `auto_voice.mode = "planner"` 下于主 Planner 模型生成回复前先行研判最近对话上下文。
    - 支持 `llm_gate`（默认：基于用户自定义 `decision_prompt` 执行 `force` / `forbid` / `auto` 三态硬干涉——`forbid` 物理隐藏语音工具与扩展，`force` 注入强指令并配合出站兜底确保不退回纯文字，`auto` 放行给主模型自主权衡）与 `prompt_only`（零额外调用，仅注入软引导规则）两种模式。
    - 内置零延迟本地快速规则短路（显式要求语音/文字、冷却时间、代码块与长链接检测）与多步 Tool Loop 同轮次决策缓存，避免单轮对话重复裁决。
+9. **网络代理支持（`[proxy]`）**
+   - 默认关闭；开启后 TTS 合成请求与模型列表文档同步均通过指定的 HTTP/HTTPS 代理发出，配置热重载后立即生效。
+   - 支持 `http://127.0.0.1:7890`、`https://...` 以及内嵌认证的 `http://user:pass@host:port`（账号密码自动 URL 解码），日志中的代理地址会脱敏。
+   - 关闭时保持原有行为，继续沿用 `HTTP_PROXY` / `HTTPS_PROXY` 等系统环境变量代理；暂不支持 SOCKS 代理。
 
 ## 目录结构
 
@@ -112,6 +116,22 @@ send_injected_text_to_chat = false
   - `auto`：保留正常的 `planner_temperature` 提示词策略由主模型自行决定。
 - `mode = "prompt_only"`：不额外调用裁判 LLM，直接将 `decision_prompt` 附加到 Planner 提示词中作为软约束。
 - `fast_rules_enabled = true`：先走零延迟本地规则短路（明确拒绝语音、代码块或长 URL 直接 `forbid`；明确索要语音直接 `force`；在 `cooldown_seconds` 冷却期内且未明确要求语音时 `forbid`）。
+
+### 网络代理（可选）
+
+若所在网络访问 Fish Audio 需要代理，可在 `config.toml` 中开启 `[proxy]`：
+
+```toml
+[proxy]
+enabled = true
+url = "http://127.0.0.1:7890"
+# 需要认证时可直接内嵌账号密码（会自动 URL 解码）
+# url = "http://user:pass@127.0.0.1:7890"
+```
+
+- 代理同时作用于 `/v1/tts` 合成请求与 `docs.fish.audio` 模型列表同步。
+- 仅支持 HTTP/HTTPS 代理；填写 `socks5://` 等协议时会记录警告并回退直连/环境变量代理，不影响插件其余功能。
+- 关闭代理时沿用系统 `HTTP_PROXY` / `HTTPS_PROXY` 环境变量；开启显式代理后优先使用该地址。
 
 ## 暴露组件
 

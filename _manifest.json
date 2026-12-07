@@ -9,8 +9,8 @@
       "fallback": "volume-2"
     }
   },
-  "version": "1.3.0",
-  "description": "Fish Audio TTS 与音色克隆 MaiBot 插件，适配 /v1/tts (默认 s3-pro-free，支持 s3-pro / drama-3 / s2.1-pro / s2-pro / s1)，支持从官方文档实时获取与刷新模型列表、前置 Prompt 语音裁决 ([voice_gate])、行内情绪与语气标签自动注入、/fishaudio [emo] 强制语音命令、Planner 自主决策语音回复、独立温度/概率滑块、云端 reference_id 与本地 voices/ MessagePack 即时复刻及 ffmpeg 本地调音",
+  "version": "1.4.0",
+  "description": "Fish Audio TTS 与音色克隆 MaiBot 插件，适配 /v1/tts (默认 s3-pro-free，支持 s3-pro / drama-3 / s2.1-pro / s2-pro / s1)，支持从官方文档实时获取与刷新模型列表、HTTP/HTTPS 网络代理、前置 Prompt 语音裁决 ([voice_gate])、行内情绪与语气标签自动注入、/fishaudio [emo] 强制语音命令、Planner 自主决策语音回复、独立温度/概率滑块、云端 reference_id 与本地 voices/ MessagePack 即时复刻及 ffmpeg 本地调音",
   "author": {
     "name": "met-tk",
     "url": "https://github.com/met-tk"

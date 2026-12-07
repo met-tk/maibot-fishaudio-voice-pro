@@ -10,6 +10,7 @@ import re
 import time
 from dataclasses import dataclass
 from typing import Any, Optional, Sequence
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import aiohttp
 
@@ -20,7 +21,7 @@ OPENAPI_SPEC_URL = "https://docs.fish.audio/api-reference/openapi.json"
 _MODEL_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 _DOC_HEADERS = {
     "Accept": "text/markdown, text/plain, application/json, text/html;q=0.9",
-    "User-Agent": "maibot-fishaudio-voice-pro/1.3.0",
+    "User-Agent": "maibot-fishaudio-voice-pro/1.4.0",
 }
 
 try:
@@ -40,6 +41,52 @@ def resolve_tts_endpoint(raw_url: str) -> str:
     if lowered.endswith("/v1"):
         return f"{cleaned}/tts"
     return f"{cleaned}/v1/tts"
+
+
+@dataclass(frozen=True)
+class ProxySettings:
+    """网络代理配置快照（仅支持 HTTP/HTTPS 代理）。"""
+
+    url: str = ""
+    auth: Optional[aiohttp.BasicAuth] = None
+
+    def request_kwargs(self) -> dict[str, Any]:
+        """转换为 aiohttp 请求关键字参数；未启用时返回空字典。"""
+        if not self.url:
+            return {}
+        kwargs: dict[str, Any] = {"proxy": self.url}
+        if self.auth is not None:
+            kwargs["proxy_auth"] = self.auth
+        return kwargs
+
+
+def resolve_proxy_settings(raw_url: str) -> ProxySettings:
+    """归一化代理地址：补全 http://、剥离并解码内嵌账号密码、校验协议与主机名。"""
+    cleaned = str(raw_url or "").strip()
+    if not cleaned:
+        return ProxySettings()
+    if "://" not in cleaned:
+        cleaned = f"http://{cleaned}"
+    try:
+        parts = urlsplit(cleaned)
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(f"代理地址格式无效: {exc}") from exc
+    scheme = (parts.scheme or "").lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError(f"不支持的代理协议 {scheme or '(空)'}，仅支持 http/https")
+    host = (parts.hostname or "").strip()
+    if not host:
+        raise ValueError("代理地址缺少主机名")
+    host = f"[{host}]" if ":" in host else host
+    auth: Optional[aiohttp.BasicAuth] = None
+    if parts.username is not None:
+        auth = aiohttp.BasicAuth(unquote(parts.username), unquote(parts.password or ""))
+    netloc = f"{host}:{port}" if port else host
+    return ProxySettings(
+        url=urlunsplit((scheme, netloc, (parts.path or "").rstrip("/"), parts.query, "")),
+        auth=auth,
+    )
 
 
 @dataclass(frozen=True)
@@ -115,10 +162,17 @@ class FishAudioTTSService:
         retry_backoff: float = DEFAULT_RETRY_BACKOFF,
         max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
         stall_timeout: Optional[float] = None,
+        proxy_url: str = "",
     ) -> None:
         self.api_key = api_key.strip() if api_key else ""
         self.api_base_url = resolve_tts_endpoint(api_base_url)
         self.logger = logger or logging.getLogger(__name__)
+        self.proxy_url = str(proxy_url or "").strip()
+        try:
+            self.proxy = resolve_proxy_settings(self.proxy_url)
+        except ValueError as exc:
+            self.logger.warning("Fish Audio TTS 代理配置无效，已回退为直连/环境变量代理: %s", exc)
+            self.proxy = ProxySettings()
         self._session: Optional[aiohttp.ClientSession] = None
         self._retired_sessions: list[Any] = []
         self._inflight_requests: int = 0
@@ -323,7 +377,12 @@ class FishAudioTTSService:
         except Exception as exc:
             self.logger.warning("获取 Fish Audio 文档会话失败: %s", exc)
             session = None
-        return await fetch_fish_tts_models(session=session, timeout_seconds=timeout_seconds, logger=self.logger)
+        return await fetch_fish_tts_models(
+            session=session,
+            timeout_seconds=timeout_seconds,
+            logger=self.logger,
+            proxy_url=self.proxy_url,
+        )
 
     async def close(self) -> None:
         sessions: list[Any] = []
@@ -402,6 +461,7 @@ class FishAudioTTSService:
                             data=body_bytes,
                             headers=headers,
                             timeout=self._build_timeout(),
+                            **self.proxy.request_kwargs(),
                         ) as response:
                             if response.status == 200:
                                 return await self._parse_response(response, text_content)
@@ -585,10 +645,18 @@ async def fetch_fish_tts_models(
     capabilities_html_url: str = CAPABILITIES_HTML_URL,
     timeout_seconds: float = 5.0,
     logger: Optional[logging.Logger] = None,
+    proxy_url: str = "",
 ) -> dict[str, Any]:
     owned_session = session is None
     last_error = "model documents unavailable"
     deadline = time.monotonic() + max(1.0, float(timeout_seconds))
+    proxy_kwargs: dict[str, Any] = {}
+    if str(proxy_url or "").strip():
+        try:
+            proxy_kwargs = resolve_proxy_settings(proxy_url).request_kwargs()
+        except ValueError as exc:
+            if logger is not None:
+                logger.warning("Fish Audio 模型文档请求代理配置无效，已回退为直连/环境变量代理: %s", exc)
     try:
         if session is None:
             session = aiohttp.ClientSession(trust_env=True)
@@ -603,7 +671,9 @@ async def fetch_fish_tts_models(
             try:
                 timeout = aiohttp.ClientTimeout(total=min(3.5, remaining))
                 async with asyncio.timeout(remaining):
-                    async with session.get(url, headers=_DOC_HEADERS, timeout=timeout) as response:
+                    async with session.get(
+                        url, headers=_DOC_HEADERS, timeout=timeout, **proxy_kwargs
+                    ) as response:
                         if response.status != 200:
                             raise ValueError(f"HTTP {response.status}")
                         body = await response.text()
